@@ -3,13 +3,23 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use reqwest::Client;
 use serde_json::Value;
+use starknet_rust::{
+    accounts::{Account, ExecutionEncoding, SingleOwnerAccount},
+    core::{
+        chain_id,
+        types::{Call, Felt},
+        utils::get_selector_from_name,
+    },
+    providers::{
+        Url,
+        jsonrpc::{HttpTransport, JsonRpcClient},
+    },
+    signers::{LocalWallet, SigningKey},
+};
 
-/// Measure the end-to-end latency of a pre-confirmed block becoming available
-/// via Pathfinder's JSON-RPC, relative to its appearance on the feeder gateway.
-///
-/// For each sample: detect a new pre-confirmed block B at the feeder gateway
-/// (timestamp T0), then poll Pathfinder's `pre_confirmed` RPC until it returns
-/// that same block B (timestamp T1). The sample latency is `deltaT = T1 - T0`.
+/// Measure the end-to-end latency of a freshly-created transaction
+/// becoming available via Pathfinder's JSON-RPC, relative to its
+/// appearance on the feeder gateway.
 #[derive(Parser, Debug)]
 #[command(about, long_about = None)]
 struct Args {
@@ -51,27 +61,81 @@ struct Args {
     /// the detected block (e.g. it was skipped).
     #[arg(long, default_value_t = 30)]
     sample_timeout_s: u64,
+
+    /// Address of the account creating testing Starknet
+    /// transactions. Must be funded.
+    #[arg(long)]
+    test_account_address: String,
+
+    /// Secret key of the account creating Starknet transactions.
+    #[arg(long)]
+    test_account_key: String,
+
+    // Address of the contract invoked by testing Starknet
+    // transactions.
+    #[arg(long)]
+    test_contract_address: String,
+
+    // Name of the contract method invoked by Starknet transactions.
+    #[arg(long)]
+    test_contract_method: String,
 }
 
 /// Outcome of measuring a single detected block.
 enum Outcome {
-    /// Pathfinder served block B; carries the measured latency.
-    Sample(Duration),
+    /// Pathfinder served block B; carries the measured latencies.
+    Sample(Duration, Duration),
     /// Pathfinder jumped to a higher height; B was skipped.
     Skipped(u64),
     /// Neither B nor a higher block appeared before the timeout.
     Timeout,
 }
 
-/// Poll the feeder gateway for the latest pre-confirmed block number.
+/// Create a testing transaction.
+async fn add_invoke_tx(
+    provider: &JsonRpcClient<HttpTransport>,
+    test_account_address: &str,
+    test_account_key: &str,
+    test_contract_address: &str,
+    test_contract_method: &str,
+) -> eyre::Result<String> {
+    let signer = LocalWallet::from(SigningKey::from_secret_scalar(Felt::from_hex(
+        test_account_key,
+    )?));
+    let address = Felt::from_hex(test_account_address)?;
+    let contract_address = Felt::from_hex(&test_contract_address)?;
+
+    let account = SingleOwnerAccount::new(
+        provider,
+        signer,
+        address,
+        chain_id::SEPOLIA,
+        ExecutionEncoding::New,
+    );
+
+    let result = account
+        .execute_v3(vec![Call {
+            to: contract_address,
+            selector: get_selector_from_name(test_contract_method)?,
+            calldata: vec![],
+        }])
+        .send()
+        .await?;
+
+    Ok(result.transaction_hash.to_hex_string())
+}
+
+/// Poll the feeder gateway for the expected transaction.
 ///
-/// We always query with an empty `blockIdentifier`, which forces the gateway to
-/// return a `Full` response that includes the top-level `block_number`.
-/// Returns `Ok(None)` when the response unexpectedly lacks a block number.
+/// We always query with an empty `blockIdentifier`, which forces the
+/// gateway to return a `Full` response that includes the top-level
+/// `block_number`.  Returns `Ok(None)` when the response doesn't have
+/// the transaction, or (unexpectedly) lacks a block number.
 async fn fetch_feeder_block_number(
     client: &Client,
     feeder_url: &str,
     api_key: &str,
+    tx_hash: &str,
 ) -> eyre::Result<Option<u64>> {
     let url = format!(
         "{}/get_preconfirmed_block?blockNumber=latest&blockIdentifier=&knownTransactionCount=0",
@@ -83,13 +147,35 @@ async fn fetch_feeder_block_number(
         .send()
         .await?;
     let json: Value = resp.json().await?;
-    Ok(json.get("block_number").and_then(Value::as_u64))
+    let found = if let Some(Value::Array(transactions)) = json.get("transactions") {
+        transactions.iter().any(|it| {
+            if let Some(Value::String(hash)) = it.get("transaction_hash") {
+                hash == tx_hash
+            } else {
+                false
+            }
+        })
+    } else {
+        false
+    };
+    let result = if found {
+        json.get("block_number").and_then(Value::as_u64)
+    } else {
+        None
+    };
+    Ok(result)
 }
 
-/// Poll Pathfinder for the pre-confirmed block number via JSON-RPC.
-/// Returns `Ok(None)` when the reply has no `result.block_number` (e.g. an
-/// error response while syncing, or no pre-confirmed block yet).
-async fn fetch_rpc_block_number(client: &Client, rpc_url: &str) -> eyre::Result<Option<u64>> {
+/// Poll Pathfinder for the expected transaction.
+///
+/// Returns `Ok(None)` when the reply doesn't have the transaction, or
+/// has no `result.block_number` (e.g. an error response while
+/// syncing, or no pre-confirmed block yet).
+async fn fetch_rpc_block_number(
+    client: &Client,
+    rpc_url: &str,
+    tx_hash: &str,
+) -> eyre::Result<Option<u64>> {
     let req = serde_json::json!({
         "id": 1,
         "jsonrpc": "2.0",
@@ -98,16 +184,34 @@ async fn fetch_rpc_block_number(client: &Client, rpc_url: &str) -> eyre::Result<
     });
     let resp = client.post(rpc_url).json(&req).send().await?;
     let json: Value = resp.json().await?;
-    Ok(json.pointer("/result/block_number").and_then(Value::as_u64))
+    let found = if let Some(Value::Array(transactions)) = json.pointer("/result/transactions") {
+        transactions.iter().any(|it| {
+            if let Value::String(hash) = it {
+                hash == tx_hash
+            } else {
+                false
+            }
+        })
+    } else {
+        false
+    };
+    let result = if found {
+        json.pointer("/result/block_number").and_then(Value::as_u64)
+    } else {
+        None
+    };
+    Ok(result)
 }
 
 /// Nearest-rank percentile over an ascending-sorted slice.
-fn percentile(sorted: &[Duration], p: f64) -> Duration {
+///
+/// Note that the key of the sort is the _second_ duration.
+fn percentile(sorted: &[(Duration, Duration)], p: f64) -> Duration {
     let n = sorted.len();
     debug_assert!(n > 0);
     let rank = ((p / 100.0) * n as f64).ceil() as usize;
     let idx = rank.saturating_sub(1).min(n - 1);
-    sorted[idx]
+    sorted[idx].1
 }
 
 fn ms(d: Duration) -> f64 {
@@ -122,9 +226,10 @@ async fn main() -> eyre::Result<()> {
     let rpc_poll_period = Duration::from_millis(args.rpc_poll_period_ms);
     let sample_timeout = Duration::from_secs(args.sample_timeout_s);
 
+    let provider = JsonRpcClient::new(HttpTransport::new(Url::parse(&args.rpc_url)?));
     let client = Client::new();
 
-    println!("block-poke pre-confirmed latency measurement");
+    println!("block-poke known tx latency measurement");
     println!("  feeder url        : {}", args.feeder_url);
     println!("  rpc url           : {}", args.rpc_url);
     println!("  feeder poll period: {} ms", args.feeder_poll_period_ms);
@@ -136,37 +241,39 @@ async fn main() -> eyre::Result<()> {
     );
     println!();
 
-    // Establish a baseline so the first detected transition is a genuinely new
-    // block rather than whatever happens to be current at startup.
-    let mut prev = loop {
-        match fetch_feeder_block_number(&client, &args.feeder_url, &args.api_key).await {
-            Ok(Some(n)) => break n,
-            Ok(None) => eprintln!("feeder returned no block_number; retrying"),
-            Err(e) => eprintln!("feeder poll failed: {e}; retrying"),
-        }
-        tokio::time::sleep(feeder_poll_period).await;
-    };
-    println!("baseline pre-confirmed block at feeder: {prev}");
-
-    let mut samples: Vec<Duration> = Vec::new();
+    let mut samples: Vec<(Duration, Duration)> = Vec::new();
     let mut misses = 0usize;
 
     while samples.len() < args.samples {
+        // 0. Create the test transaction.
+        let tx_hash = add_invoke_tx(
+            &provider,
+            &args.test_account_address,
+            &args.test_account_key,
+            &args.test_contract_address,
+            &args.test_contract_method,
+        )
+        .await?;
+        let tgen = Instant::now();
+        println!("waiting for {tx_hash}");
+
         // 1. Wait for a new block B to appear at the feeder gateway; stamp T0.
         let (b, t0) = loop {
-            tokio::time::sleep(feeder_poll_period).await;
-            match fetch_feeder_block_number(&client, &args.feeder_url, &args.api_key).await {
-                Ok(Some(n)) if n > prev => break (n, Instant::now()),
+            match fetch_feeder_block_number(&client, &args.feeder_url, &args.api_key, &tx_hash)
+                .await
+            {
+                Ok(Some(n)) => break (n, Instant::now()),
                 Ok(_) => {}
                 Err(e) => eprintln!("feeder poll failed: {e}; retrying"),
             }
+            tokio::time::sleep(feeder_poll_period).await;
         };
 
         // 2. Poll Pathfinder until it serves B (T1), skips past it, or times out.
         let deadline = Instant::now() + sample_timeout;
         let outcome = loop {
-            match fetch_rpc_block_number(&client, &args.rpc_url).await {
-                Ok(Some(r)) if r == b => break Outcome::Sample(t0.elapsed()),
+            match fetch_rpc_block_number(&client, &args.rpc_url, &tx_hash).await {
+                Ok(Some(r)) if r == b => break Outcome::Sample(t0 - tgen, t0.elapsed()),
                 Ok(Some(r)) if r > b => break Outcome::Skipped(r),
                 // r < b (not served yet) or no/err result: keep polling.
                 Ok(_) => {}
@@ -178,22 +285,21 @@ async fn main() -> eyre::Result<()> {
             tokio::time::sleep(rpc_poll_period).await;
         };
 
-        // 3. Record the outcome and resync the baseline.
+        // 3. Record the outcome.
         match outcome {
-            Outcome::Sample(dt) => {
+            Outcome::Sample(ext, dt) => {
                 println!(
-                    "sample {:>3}/{}: block {b}  deltaT = {:.3} ms",
+                    "sample {:>3}/{}: block {b}  prelude = {:.3} ms  deltaT = {:.3} ms",
                     samples.len() + 1,
                     args.samples,
+                    ms(ext),
                     ms(dt)
                 );
-                samples.push(dt);
-                prev = b;
+                samples.push((ext, dt));
             }
             Outcome::Skipped(r) => {
                 println!("           block {b}  MISS (skipped; Pathfinder jumped to {r})");
                 misses += 1;
-                prev = r;
             }
             Outcome::Timeout => {
                 println!(
@@ -201,7 +307,6 @@ async fn main() -> eyre::Result<()> {
                     args.sample_timeout_s
                 );
                 misses += 1;
-                prev = b;
             }
         }
     }
@@ -215,21 +320,21 @@ async fn main() -> eyre::Result<()> {
     // }
 
     let mut sorted = samples.clone();
-    sorted.sort();
+    sorted.sort_by_key(|p| p.1);
 
     println!("all samples, sorted (ms):");
     for (i, d) in sorted.iter().enumerate() {
-        println!("  {:>3}: {:.3}", i + 1, ms(*d));
+        println!("  {:>3}: {:.3} {:.3}", i + 1, ms(d.0), ms(d.1));
     }
 
     println!();
     println!("latency (ms):");
-    println!("  min : {:.3}", ms(sorted[0]));
+    println!("  min : {:.3}", ms(sorted[0].1));
     println!("  p50 : {:.3}", ms(percentile(&sorted, 50.0)));
     println!("  p90 : {:.3}", ms(percentile(&sorted, 90.0)));
     println!("  p95 : {:.3}", ms(percentile(&sorted, 95.0)));
     println!("  p99 : {:.3}", ms(percentile(&sorted, 99.0)));
-    println!("  max : {:.3}", ms(sorted[sorted.len() - 1]));
+    println!("  max : {:.3}", ms(sorted[sorted.len() - 1].1));
 
     Ok(())
 }
