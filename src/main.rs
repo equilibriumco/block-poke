@@ -1,8 +1,16 @@
+use std::fmt;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
 use reqwest::Client;
 use serde_json::Value;
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy)]
+pub enum RpcMethodName {
+    WithTxHashes,
+    WithTxs,
+    WithReceipts,
+}
 
 /// Measure the end-to-end latency of a pre-confirmed block becoming available
 /// via Pathfinder's JSON-RPC, relative to its appearance on the feeder gateway.
@@ -25,6 +33,12 @@ struct Args {
     /// carries `block_number`.
     #[arg(long, default_value = "http://127.0.0.1:9545/rpc/v0_10")]
     rpc_url: String,
+
+    /// The JSON-RPC API to call. It should take a `block_id` argument
+    /// and return some kind of a block object (of which this program
+    /// uses only the `block_number` attribute).
+    #[arg(long, default_value = "starknet_getBlockWithTxHashes", value_parser = parse_method_name)]
+    rpc_method: RpcMethodName,
 
     /// Feeder gateway API key, sent as the `X-Throttling-Bypass` header.
     /// Mandatory: the feeder gateway rejects/throttles unauthenticated polling.
@@ -63,6 +77,25 @@ enum Outcome {
     Timeout,
 }
 
+impl fmt::Display for RpcMethodName {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            RpcMethodName::WithTxHashes => write!(f, "starknet_getBlockWithTxHashes"),
+            RpcMethodName::WithTxs => write!(f, "starknet_getBlockWithTxs"),
+            RpcMethodName::WithReceipts => write!(f, "starknet_getBlockWithReceipts"),
+        }
+    }
+}
+
+fn parse_method_name(s: &str) -> Result<RpcMethodName, String> {
+    match s {
+        "starknet_getBlockWithTxHashes" => Ok(RpcMethodName::WithTxHashes),
+        "starknet_getBlockWithTxs" => Ok(RpcMethodName::WithTxs),
+        "starknet_getBlockWithReceipts" => Ok(RpcMethodName::WithReceipts),
+        _ => Err("unknown name".to_string()),
+    }
+}
+
 /// Poll the feeder gateway for the latest pre-confirmed block number.
 ///
 /// We always query with an empty `blockIdentifier`, which forces the gateway to
@@ -89,11 +122,15 @@ async fn fetch_feeder_block_number(
 /// Poll Pathfinder for the pre-confirmed block number via JSON-RPC.
 /// Returns `Ok(None)` when the reply has no `result.block_number` (e.g. an
 /// error response while syncing, or no pre-confirmed block yet).
-async fn fetch_rpc_block_number(client: &Client, rpc_url: &str) -> eyre::Result<Option<u64>> {
+async fn fetch_rpc_block_number(
+    client: &Client,
+    rpc_url: &str,
+    rpc_method: RpcMethodName,
+) -> eyre::Result<Option<u64>> {
     let req = serde_json::json!({
         "id": 1,
         "jsonrpc": "2.0",
-        "method": "starknet_getBlockWithTxHashes",
+        "method": rpc_method.to_string(),
         "params": ["pre_confirmed"]
     });
     let resp = client.post(rpc_url).json(&req).send().await?;
@@ -127,6 +164,7 @@ async fn main() -> eyre::Result<()> {
     println!("block-poke pre-confirmed latency measurement");
     println!("  feeder url        : {}", args.feeder_url);
     println!("  rpc url           : {}", args.rpc_url);
+    println!("  rpc method        : {}", args.rpc_method);
     println!("  feeder poll period: {} ms", args.feeder_poll_period_ms);
     println!("  rpc poll period   : {} ms", args.rpc_poll_period_ms);
     println!("  samples requested : {}", args.samples);
@@ -165,7 +203,7 @@ async fn main() -> eyre::Result<()> {
         // 2. Poll Pathfinder until it serves B (T1), skips past it, or times out.
         let deadline = Instant::now() + sample_timeout;
         let outcome = loop {
-            match fetch_rpc_block_number(&client, &args.rpc_url).await {
+            match fetch_rpc_block_number(&client, &args.rpc_url, args.rpc_method).await {
                 Ok(Some(r)) if r == b => break Outcome::Sample(t0.elapsed()),
                 Ok(Some(r)) if r > b => break Outcome::Skipped(r),
                 // r < b (not served yet) or no/err result: keep polling.
