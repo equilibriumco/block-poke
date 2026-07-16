@@ -1,15 +1,20 @@
 use std::time::{Duration, Instant};
 
 use clap::Parser;
+use eyre::WrapErr;
 use reqwest::Client;
 use serde_json::Value;
+use starknet_rust::core::types::ConfirmedBlockId;
+use starknet_rust_tokio_tungstenite::{NewHeadsSubscription, NewHeadsUpdate, TungsteniteStream};
 
-/// Measure the end-to-end latency of a pre-confirmed block becoming available
-/// via Pathfinder's JSON-RPC, relative to its appearance on the feeder gateway.
+/// Measure the end-to-end latency of a block becoming available via
+/// Pathfinder's JSON-RPC, relative to its appearance on the feeder
+/// gateway.
 ///
-/// For each sample: detect a new pre-confirmed block B at the feeder gateway
-/// (timestamp T0), then poll Pathfinder's `pre_confirmed` RPC until it returns
-/// that same block B (timestamp T1). The sample latency is `deltaT = T1 - T0`.
+/// For each sample: detect a new block B at the feeder gateway
+/// (timestamp T0), then poll Pathfinder's `pre_confirmed` RPC until
+/// it returns that same block B (timestamp T1). The sample latency is
+/// `deltaT = T1 - T0`.
 #[derive(Parser, Debug)]
 #[command(about, long_about = None)]
 struct Args {
@@ -21,10 +26,9 @@ struct Args {
     )]
     feeder_url: String,
 
-    /// Pathfinder JSON-RPC endpoint. Must be v0.10+ so the pre-confirmed reply
-    /// carries `block_number`.
-    #[arg(long, default_value = "http://127.0.0.1:9545/rpc/v0_10")]
-    rpc_url: String,
+    /// Pathfinder WebSocket endpoint.
+    #[arg(long, default_value = "ws://127.0.0.1:9545/rpc/v0_10")]
+    ws_url: String,
 
     /// Feeder gateway API key, sent as the `X-Throttling-Bypass` header.
     /// Mandatory: the feeder gateway rejects/throttles unauthenticated polling.
@@ -63,7 +67,7 @@ enum Outcome {
     Timeout,
 }
 
-/// Poll the feeder gateway for the latest pre-confirmed block number.
+/// Poll the feeder gateway for the latest block number.
 ///
 /// We always query with an empty `blockIdentifier`, which forces the gateway to
 /// return a `Full` response that includes the top-level `block_number`.
@@ -74,7 +78,7 @@ async fn fetch_feeder_block_number(
     api_key: &str,
 ) -> eyre::Result<Option<u64>> {
     let url = format!(
-        "{}/get_preconfirmed_block?blockNumber=latest&blockIdentifier=&knownTransactionCount=0",
+        "{}/get_block?blockNumber=latest&headerOnly=true",
         feeder_url.trim_end_matches('/')
     );
     let resp = client
@@ -86,19 +90,17 @@ async fn fetch_feeder_block_number(
     Ok(json.get("block_number").and_then(Value::as_u64))
 }
 
-/// Poll Pathfinder for the pre-confirmed block number via JSON-RPC.
-/// Returns `Ok(None)` when the reply has no `result.block_number` (e.g. an
-/// error response while syncing, or no pre-confirmed block yet).
-async fn fetch_rpc_block_number(client: &Client, rpc_url: &str) -> eyre::Result<Option<u64>> {
-    let req = serde_json::json!({
-        "id": 1,
-        "jsonrpc": "2.0",
-        "method": "starknet_getBlockWithTxHashes",
-        "params": ["pre_confirmed"]
-    });
-    let resp = client.post(rpc_url).json(&req).send().await?;
-    let json: Value = resp.json().await?;
-    Ok(json.pointer("/result/block_number").and_then(Value::as_u64))
+async fn recv_rpc_block_number(subscription: &mut NewHeadsSubscription) -> eyre::Result<u64> {
+    loop {
+        match subscription.recv().await? {
+            NewHeadsUpdate::NewHeader(block_header) => {
+                return Ok(block_header.block_number);
+            }
+            NewHeadsUpdate::Reorg(reorg) => {
+                println!("got reorg {:?}", reorg);
+            }
+        }
+    }
 }
 
 /// Nearest-rank percentile over an ascending-sorted slice.
@@ -123,10 +125,13 @@ async fn main() -> eyre::Result<()> {
     let sample_timeout = Duration::from_secs(args.sample_timeout_s);
 
     let client = Client::new();
+    let stream = TungsteniteStream::connect(&args.ws_url, Duration::from_secs(5))
+        .await
+        .context("WebSocket connection failed")?;
 
-    println!("block-poke pre-confirmed latency measurement");
+    println!("block-poke latency measurement");
     println!("  feeder url        : {}", args.feeder_url);
-    println!("  rpc url           : {}", args.rpc_url);
+    println!("  ws url           : {}", args.ws_url);
     println!("  feeder poll period: {} ms", args.feeder_poll_period_ms);
     println!("  rpc poll period   : {} ms", args.rpc_poll_period_ms);
     println!("  samples requested : {}", args.samples);
@@ -146,7 +151,11 @@ async fn main() -> eyre::Result<()> {
         }
         tokio::time::sleep(feeder_poll_period).await;
     };
-    println!("baseline pre-confirmed block at feeder: {prev}");
+    println!("baseline block at feeder: {prev}");
+
+    let mut subscription = stream.subscribe_new_heads(ConfirmedBlockId::Latest)
+        .await
+        .context("WebSocket subscription failed")?;
 
     let mut samples: Vec<Duration> = Vec::new();
     let mut misses = 0usize;
@@ -165,10 +174,10 @@ async fn main() -> eyre::Result<()> {
         // 2. Poll Pathfinder until it serves B (T1), skips past it, or times out.
         let deadline = Instant::now() + sample_timeout;
         let outcome = loop {
-            match fetch_rpc_block_number(&client, &args.rpc_url).await {
-                Ok(Some(r)) if r == b => break Outcome::Sample(t0.elapsed()),
-                Ok(Some(r)) if r > b => break Outcome::Skipped(r),
-                // r < b (not served yet) or no/err result: keep polling.
+            match recv_rpc_block_number(&mut subscription).await {
+                Ok(r) if r == b => break Outcome::Sample(t0.elapsed()),
+                Ok(r) if r > b => break Outcome::Skipped(r),
+                // r < b (not served yet): keep polling.
                 Ok(_) => {}
                 Err(e) => eprintln!("rpc poll failed: {e}; retrying"),
             }
