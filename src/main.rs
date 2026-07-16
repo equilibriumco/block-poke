@@ -79,6 +79,10 @@ struct Args {
     // Name of the contract method invoked by Starknet transactions.
     #[arg(long)]
     test_contract_method: String,
+
+    // Summarize the "upload" times, before transactions appear on gw.
+    #[arg(long, default_value = "false")]
+    sort_by_upload: bool,
 }
 
 /// Outcome of measuring a single detected block.
@@ -204,14 +208,12 @@ async fn fetch_rpc_block_number(
 }
 
 /// Nearest-rank percentile over an ascending-sorted slice.
-///
-/// Note that the key of the sort is the _second_ duration.
-fn percentile(sorted: &[(Duration, Duration)], p: f64) -> Duration {
+fn percentile(sorted: &[(Duration, Duration)], p: f64) -> (Duration, Duration) {
     let n = sorted.len();
     debug_assert!(n > 0);
     let rank = ((p / 100.0) * n as f64).ceil() as usize;
     let idx = rank.saturating_sub(1).min(n - 1);
-    sorted[idx].1
+    sorted[idx]
 }
 
 fn ms(d: Duration) -> f64 {
@@ -289,7 +291,7 @@ async fn main() -> eyre::Result<()> {
         match outcome {
             Outcome::Sample(ext, dt) => {
                 println!(
-                    "sample {:>3}/{}: block {b}  prelude = {:.3} ms  deltaT = {:.3} ms",
+                    "sample {:>3}/{}: block {b}  upload = {:.3} ms  deltaT = {:.3} ms",
                     samples.len() + 1,
                     args.samples,
                     ms(ext),
@@ -314,13 +316,10 @@ async fn main() -> eyre::Result<()> {
     // Summary.
     println!();
     println!("collected {} samples ({} misses)", samples.len(), misses);
-    // println!("all samples (ms):");
-    // for (i, d) in samples.iter().enumerate() {
-    //     println!("  {:>3}: {:.3}", i + 1, ms(*d));
-    // }
 
     let mut sorted = samples.clone();
-    sorted.sort_by_key(|p| p.1);
+    let key_selector = if args.sort_by_upload { |p: &(Duration, Duration)| p.0 } else { |p: &(Duration, Duration)| p.1 };
+    sorted.sort_by_key(key_selector);
 
     println!("all samples, sorted (ms):");
     for (i, d) in sorted.iter().enumerate() {
@@ -329,12 +328,12 @@ async fn main() -> eyre::Result<()> {
 
     println!();
     println!("latency (ms):");
-    println!("  min : {:.3}", ms(sorted[0].1));
-    println!("  p50 : {:.3}", ms(percentile(&sorted, 50.0)));
-    println!("  p90 : {:.3}", ms(percentile(&sorted, 90.0)));
-    println!("  p95 : {:.3}", ms(percentile(&sorted, 95.0)));
-    println!("  p99 : {:.3}", ms(percentile(&sorted, 99.0)));
-    println!("  max : {:.3}", ms(sorted[sorted.len() - 1].1));
+    println!("  min : {:.3}", ms(key_selector(&sorted[0])));
+    println!("  p50 : {:.3}", ms(key_selector(&percentile(&sorted, 50.0))));
+    println!("  p90 : {:.3}", ms(key_selector(&percentile(&sorted, 90.0))));
+    println!("  p95 : {:.3}", ms(key_selector(&percentile(&sorted, 95.0))));
+    println!("  p99 : {:.3}", ms(key_selector(&percentile(&sorted, 99.0))));
+    println!("  max : {:.3}", ms(key_selector(&sorted[sorted.len() - 1])));
 
     Ok(())
 }
