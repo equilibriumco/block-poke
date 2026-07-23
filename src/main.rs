@@ -16,6 +16,7 @@ use starknet_rust::{
     },
     signers::{LocalWallet, SigningKey},
 };
+use tokio::time::timeout;
 
 /// Measure the end-to-end latency of a freshly-created transaction
 /// becoming available via Pathfinder's JSON-RPC, relative to its
@@ -62,6 +63,10 @@ struct Args {
     #[arg(long, default_value_t = 30)]
     sample_timeout_s: u64,
 
+    /// Network call timeout in seconds.
+    #[arg(long, default_value_t = 15)]
+    network_timeout_s: u64,
+
     /// Address of the account creating testing Starknet
     /// transactions. Must be funded.
     #[arg(long)]
@@ -98,6 +103,7 @@ enum Outcome {
 /// Create a testing transaction.
 async fn add_invoke_tx(
     provider: &JsonRpcClient<HttpTransport>,
+    network_timeout: Duration,
     test_account_address: &str,
     test_account_key: &str,
     test_contract_address: &str,
@@ -117,14 +123,17 @@ async fn add_invoke_tx(
         ExecutionEncoding::New,
     );
 
-    let result = account
-        .execute_v3(vec![Call {
-            to: contract_address,
-            selector: get_selector_from_name(test_contract_method)?,
-            calldata: vec![],
-        }])
-        .send()
-        .await?;
+    let result = timeout(
+        network_timeout,
+        account
+            .execute_v3(vec![Call {
+                to: contract_address,
+                selector: get_selector_from_name(test_contract_method)?,
+                calldata: vec![],
+            }])
+            .send(),
+    )
+    .await??;
 
     Ok(result.transaction_hash.to_hex_string())
 }
@@ -139,17 +148,21 @@ async fn fetch_feeder_block_number(
     client: &Client,
     feeder_url: &str,
     api_key: &str,
+    network_timeout: Duration,
     tx_hash: &str,
 ) -> eyre::Result<Option<u64>> {
     let url = format!(
         "{}/get_preconfirmed_block?blockNumber=latest&blockIdentifier=&knownTransactionCount=0",
         feeder_url.trim_end_matches('/')
     );
-    let resp = client
-        .get(&url)
-        .header("X-Throttling-Bypass", api_key)
-        .send()
-        .await?;
+    let resp = timeout(
+        network_timeout,
+        client
+            .get(&url)
+            .header("X-Throttling-Bypass", api_key)
+            .send(),
+    )
+    .await??;
     let json: Value = resp.json().await?;
     let found = if let Some(Value::Array(transactions)) = json.get("transactions") {
         transactions.iter().any(|it| {
@@ -178,6 +191,7 @@ async fn fetch_feeder_block_number(
 async fn fetch_rpc_block_number(
     client: &Client,
     rpc_url: &str,
+    network_timeout: Duration,
     tx_hash: &str,
 ) -> eyre::Result<Option<u64>> {
     let req = serde_json::json!({
@@ -186,7 +200,7 @@ async fn fetch_rpc_block_number(
         "method": "starknet_getBlockWithTxHashes",
         "params": ["pre_confirmed"]
     });
-    let resp = client.post(rpc_url).json(&req).send().await?;
+    let resp = timeout(network_timeout, client.post(rpc_url).json(&req).send()).await??;
     let json: Value = resp.json().await?;
     let found = if let Some(Value::Array(transactions)) = json.pointer("/result/transactions") {
         transactions.iter().any(|it| {
@@ -227,6 +241,7 @@ async fn main() -> eyre::Result<()> {
     let feeder_poll_period = Duration::from_millis(args.feeder_poll_period_ms);
     let rpc_poll_period = Duration::from_millis(args.rpc_poll_period_ms);
     let sample_timeout = Duration::from_secs(args.sample_timeout_s);
+    let network_timeout = Duration::from_secs(args.network_timeout_s);
 
     let provider = JsonRpcClient::new(HttpTransport::new(Url::parse(&args.rpc_url)?));
     let client = Client::new();
@@ -250,6 +265,7 @@ async fn main() -> eyre::Result<()> {
         // 0. Create the test transaction.
         let tx_hash = add_invoke_tx(
             &provider,
+            network_timeout,
             &args.test_account_address,
             &args.test_account_key,
             &args.test_contract_address,
@@ -261,8 +277,14 @@ async fn main() -> eyre::Result<()> {
 
         // 1. Wait for a new block B to appear at the feeder gateway; stamp T0.
         let (b, t0) = loop {
-            match fetch_feeder_block_number(&client, &args.feeder_url, &args.api_key, &tx_hash)
-                .await
+            match fetch_feeder_block_number(
+                &client,
+                &args.feeder_url,
+                &args.api_key,
+                network_timeout,
+                &tx_hash,
+            )
+            .await
             {
                 Ok(Some(n)) => break (n, Instant::now()),
                 Ok(_) => {}
@@ -274,7 +296,7 @@ async fn main() -> eyre::Result<()> {
         // 2. Poll Pathfinder until it serves B (T1), skips past it, or times out.
         let deadline = Instant::now() + sample_timeout;
         let outcome = loop {
-            match fetch_rpc_block_number(&client, &args.rpc_url, &tx_hash).await {
+            match fetch_rpc_block_number(&client, &args.rpc_url, network_timeout, &tx_hash).await {
                 Ok(Some(r)) if r == b => break Outcome::Sample(t0 - tgen, t0.elapsed()),
                 Ok(Some(r)) if r > b => break Outcome::Skipped(r),
                 // r < b (not served yet) or no/err result: keep polling.
@@ -318,7 +340,11 @@ async fn main() -> eyre::Result<()> {
     println!("collected {} samples ({} misses)", samples.len(), misses);
 
     let mut sorted = samples.clone();
-    let key_selector = if args.sort_by_upload { |p: &(Duration, Duration)| p.0 } else { |p: &(Duration, Duration)| p.1 };
+    let key_selector = if args.sort_by_upload {
+        |p: &(Duration, Duration)| p.0
+    } else {
+        |p: &(Duration, Duration)| p.1
+    };
     sorted.sort_by_key(key_selector);
 
     println!("all samples, sorted (ms):");
@@ -326,13 +352,14 @@ async fn main() -> eyre::Result<()> {
         println!("  {:>3}: {:.3} {:.3}", i + 1, ms(d.0), ms(d.1));
     }
 
+    let percentile_formatter = |p| ms(key_selector(&percentile(&sorted, p)));
     println!();
     println!("latency (ms):");
     println!("  min : {:.3}", ms(key_selector(&sorted[0])));
-    println!("  p50 : {:.3}", ms(key_selector(&percentile(&sorted, 50.0))));
-    println!("  p90 : {:.3}", ms(key_selector(&percentile(&sorted, 90.0))));
-    println!("  p95 : {:.3}", ms(key_selector(&percentile(&sorted, 95.0))));
-    println!("  p99 : {:.3}", ms(key_selector(&percentile(&sorted, 99.0))));
+    println!("  p50 : {:.3}", percentile_formatter(50.0));
+    println!("  p90 : {:.3}", percentile_formatter(90.0));
+    println!("  p95 : {:.3}", percentile_formatter(95.0));
+    println!("  p99 : {:.3}", percentile_formatter(99.0));
     println!("  max : {:.3}", ms(key_selector(&sorted[sorted.len() - 1])));
 
     Ok(())
